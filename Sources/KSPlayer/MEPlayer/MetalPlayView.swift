@@ -48,12 +48,26 @@ public final class MetalPlayView: UIView, VideoOutput {
                         displayLink.preferredFramesPerSecond = Int(preferredFramesPerSecond) << 1
                     }
                 }
-                options.updateVideo(refreshRate: fps, isDovi: isDovi, formatDescription: formatDescription)
+                let (fps, isDovi, formatDescription, options) = (fps, isDovi, formatDescription, options)
+                runOnMainThread { options.updateVideo(refreshRate: fps, isDovi: isDovi, formatDescription: formatDescription) }
             }
         }
     }
 
-    public private(set) var pixelBuffer: PixelBufferProtocol?
+    /// The frame on screen, read on the main thread while the render thread sets it.
+    public var pixelBuffer: PixelBufferProtocol? {
+        get { pixelBufferLock.withLock { shownPixelBuffer } }
+        set { pixelBufferLock.withLock { shownPixelBuffer = newValue } }
+    }
+
+    private var shownPixelBuffer: PixelBufferProtocol?
+    private let pixelBufferLock = NSLock()
+    /// The display link fires on `RenderThread`, not the main thread – the plane's picture, the display
+    /// layer's; the others' on the main thread as before.
+    private let rendersOffMain: Bool
+    /// Whether the Metal view shows in place of the display layer, kept here: the render thread reads
+    /// it, where a view's `isHidden` is the main thread's.
+    private var metalShown = false
     /// 用displayLink会导致锁屏无法draw，
     /// 用DispatchSourceTimer的话，在播放4k视频的时候repeat的时间会变长,
     /// 用MTKView的draw(in:)也是不行，会卡顿
@@ -72,6 +86,7 @@ public final class MetalPlayView: UIView, VideoOutput {
     public weak var displayLayerDelegate: DisplayLayerDelegate?
     public init(options: KSOptions) {
         self.options = options
+        rendersOffMain = options.isUseDisplayLayer()
         super.init(frame: .zero)
         addSubview(displayView)
         addSubview(metalView)
@@ -79,7 +94,8 @@ public final class MetalPlayView: UIView, VideoOutput {
         //        displayLink = CADisplayLink(block: renderFrame)
         displayLink = CADisplayLink(target: self, selector: #selector(renderFrame))
         // 一定要用common。不然在视频上面操作view的话，那就会卡顿了。
-        displayLink.add(to: .main, forMode: .common)
+        // On the main thread a frame waited for whatever else held it, and was shown late or not at all.
+        displayLink.add(to: rendersOffMain ? RenderThread.shared.runLoop : .main, forMode: .common)
         pause()
     }
 
@@ -143,11 +159,7 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     public func flush() {
         pixelBuffer = nil
-        if displayView.isHidden {
-            metalView.clear()
-        } else {
-            displayView.displayLayer.flushAndRemoveImage()
-        }
+        onRenderThread(#selector(flushPicture))
     }
 
     public func invalidate() {
@@ -155,6 +167,28 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     public func readNextFrame() {
+        onRenderThread(#selector(drawNext))
+    }
+
+    /// On the thread the display link draws on, after what it has queued there: one thread draws and
+    /// flushes, in order.
+    private func onRenderThread(_ selector: Selector) {
+        if rendersOffMain {
+            perform(selector, on: RenderThread.shared, with: nil, waitUntilDone: false)
+        } else {
+            perform(selector)
+        }
+    }
+
+    @objc private func flushPicture() {
+        if metalShown {
+            runOnMainThread { [metalView] in metalView.clear() }
+        } else {
+            displayView.displayLayer.flushAndRemoveImage()
+        }
+    }
+
+    @objc private func drawNext() {
         draw(force: true)
     }
 
@@ -183,10 +217,13 @@ extension MetalPlayView {
             let par = pixelBuffer.size
             let sar = pixelBuffer.aspectRatio
             if let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
-                if displayView.isHidden {
-                    displayView.isHidden = false
-                    metalView.isHidden = true
-                    metalView.clear()
+                if metalShown {
+                    metalShown = false
+                    runOnMainThread { [displayView, metalView] in
+                        displayView.isHidden = false
+                        metalView.isHidden = true
+                        metalView.clear()
+                    }
                 }
                 if let dar = options.customizeDar(sar: sar, par: par) {
                     pixelBuffer.aspectRatio = CGSize(width: dar.width, height: dar.height * par.width / par.height)
@@ -194,10 +231,13 @@ extension MetalPlayView {
                 checkFormatDescription(pixelBuffer: pixelBuffer)
                 set(pixelBuffer: pixelBuffer, time: cmtime)
             } else {
-                if !displayView.isHidden {
-                    displayView.isHidden = true
-                    metalView.isHidden = false
-                    displayView.displayLayer.flushAndRemoveImage()
+                if !metalShown {
+                    metalShown = true
+                    runOnMainThread { [displayView, metalView] in
+                        displayView.isHidden = true
+                        metalView.isHidden = false
+                        displayView.displayLayer.flushAndRemoveImage()
+                    }
                 }
                 let size: CGSize
                 if options.display == .plane {
@@ -221,16 +261,20 @@ extension MetalPlayView {
         }
     }
 
+    /// A new format gets a new display view – UIKit's, on the main thread, the render thread waiting
+    /// for it so that its next frame goes to the new layer. Only as the format changes.
     private func checkFormatDescription(pixelBuffer: PixelBufferProtocol) {
-        if formatDescription == nil || !pixelBuffer.matche(formatDescription: formatDescription!) {
-            if formatDescription != nil {
-                displayView.removeFromSuperview()
-                displayView = AVSampleBufferDisplayView()
-                displayView.frame = frame
-                addSubview(displayView)
+        guard formatDescription == nil || !pixelBuffer.matche(formatDescription: formatDescription!) else { return }
+        let change = {
+            if self.formatDescription != nil {
+                self.displayView.removeFromSuperview()
+                self.displayView = AVSampleBufferDisplayView()
+                self.displayView.frame = self.frame
+                self.addSubview(self.displayView)
             }
-            formatDescription = pixelBuffer.formatDescription
+            self.formatDescription = pixelBuffer.formatDescription
         }
+        if Thread.isMainThread { change() } else { DispatchQueue.main.sync(execute: change) }
     }
 
     private func set(pixelBuffer: CVPixelBuffer, time: CMTime) {
@@ -305,11 +349,10 @@ class AVSampleBufferDisplayView: UIView {
     #if canImport(UIKit)
     override public class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
     #endif
-    var displayLayer: AVSampleBufferDisplayLayer {
-        // swiftlint:disable force_cast
-        layer as! AVSampleBufferDisplayLayer
-        // swiftlint:enable force_cast
-    }
+    /// Kept from the first ask, on the main thread as the view is made: the render thread enqueues
+    /// into it, where a view's `layer` is the main thread's to ask for.
+    // swiftlint:disable:next force_cast
+    private(set) lazy var displayLayer: AVSampleBufferDisplayLayer = layer as! AVSampleBufferDisplayLayer
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -444,3 +487,32 @@ class CADisplayLink {
     }
 }
 #endif
+
+/// The thread the plane's picture is drawn on (Sportset, 2026-11-08). Its display link fired on the
+/// main thread and handed each frame to the display layer to show at once, so whatever else held the
+/// main thread – a view's update, a focus move, a list drawn – held the picture: a live channel at 50
+/// stuttered now and then, its only dropped frames under the main thread's stalls. On a thread of its
+/// own the frames keep their time.
+private final class RenderThread: Thread {
+    static let shared: RenderThread = {
+        let thread = RenderThread()
+        thread.name = "KSPlayer render"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        thread.started.wait()
+        return thread
+    }()
+
+    private let started = DispatchSemaphore(value: 0)
+    private(set) var runLoop: RunLoop!
+
+    override func main() {
+        runLoop = .current
+        // A run loop with nothing in it returns at once: a port keeps it waiting for the display link.
+        runLoop.add(NSMachPort(), forMode: .default)
+        started.signal()
+        while true {
+            autoreleasepool { _ = runLoop.run(mode: .default, before: .distantFuture) }
+        }
+    }
+}
