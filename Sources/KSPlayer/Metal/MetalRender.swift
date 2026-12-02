@@ -108,6 +108,12 @@ class MetalRender {
         display.set(encoder: encoder)
         encoder.popDebugGroup()
         encoder.endEncoding()
+        #if !targetEnvironment(simulator)
+        // A simulator's drawables report no presentation.
+        if KSOptions.logsPresentation {
+            drawable.addPresentedHandler { PresentationLog.shared.presented(at: $0.presentedTime) }
+        }
+        #endif
         commandBuffer.present(drawable)
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
@@ -212,3 +218,39 @@ extension vImage_YpCbCrToARGBMatrix {
 }
 
 // swiftlint:enable identifier_name
+
+/// When each Metal picture reached the screen, logged a second at a time while `KSOptions.logsPresentation` is on
+/// (2026-12-02): pictures shown, dropped – a presented time of 0 – and every gap between two shown that is not the
+/// middle one, a refresh. The display layer tells nothing of the kind.
+final class PresentationLog {
+    static let shared = PresentationLog()
+    private let lock = NSLock()
+    private var last: CFTimeInterval?
+    private var gaps = [Double]()
+    private var shown = 0
+    private var dropped = 0
+    private var started: CFTimeInterval = 0
+
+    func presented(at time: CFTimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        if time == 0 {
+            dropped += 1
+        } else {
+            shown += 1
+            if let last { gaps.append((time - last) * 1000) }
+            last = time
+        }
+        let now = CACurrentMediaTime()
+        if started == 0 { started = now }
+        guard now - started >= 1 else { return }
+        let middle = gaps.sorted().dropFirst(gaps.count / 2).first ?? 0
+        let odd = gaps.filter { abs($0 - middle) > middle / 4 }.map { String(format: "%.1f", $0) }
+        KSLog(level: .warning, "[present] \(shown) shown, \(dropped) dropped, \(String(format: "%.2f", middle)) ms apart"
+            + (odd.isEmpty ? ", every gap one refresh" : ", gaps \(odd.prefix(8).joined(separator: " ")) ms"))
+        gaps = []
+        shown = 0
+        dropped = 0
+        started = now
+    }
+}

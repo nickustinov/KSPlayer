@@ -216,7 +216,9 @@ extension MetalPlayView {
             let cmtime = frame.cmtime
             let par = pixelBuffer.size
             let sar = pixelBuffer.aspectRatio
-            if let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
+            if let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer(),
+               !options.drawsWithMetal(pixelBuffer: pixelBuffer, isDovi: frame.isDovi)
+            {
                 if metalShown {
                     metalShown = false
                     runOnMainThread { [displayView, metalView] in

@@ -89,6 +89,9 @@ open class KSOptions {
     public var videoFilters = [String]()
     public var syncDecodeVideo = false
     public var hardwareDecode = KSOptions.hardwareDecode
+    /// Each Metal picture's presentation logged a second at a time: shown, dropped, and the gaps that are not one
+    /// refresh (`PresentationLog`, 2026-12-02).
+    public static var logsPresentation = false
     public var asynchronousDecompression = KSOptions.asynchronousDecompression
     public var videoDisable = false
     public var canStartPictureInPictureAutomaticallyFromInline = KSOptions.canStartPictureInPictureAutomaticallyFromInline
@@ -261,6 +264,14 @@ open class KSOptions {
     // 虽然只有iOS才支持PIP。但是因为AVSampleBufferDisplayLayer能够支持HDR10+。所以默认还是推荐用AVSampleBufferDisplayLayer
     open func isUseDisplayLayer() -> Bool {
         display == .plane
+    }
+
+    /// Whether a picture the display layer would show is drawn by Metal instead, on the same thread – asked of each
+    /// picture. KSPlayer's own answer is no; an app answers yes where the display layer, handed a picture to show at
+    /// once, does not keep the pace: VideoToolbox's 4:2:0 pictures at 50 on an Apple TV at 50 Hz jumped a frame every
+    /// twenty seconds or so, FFmpeg's planar ones and Metal's every one on its own refresh (Sportset, 2026-12-02).
+    open func drawsWithMetal(pixelBuffer _: CVPixelBuffer, isDovi _: Bool) -> Bool {
+        false
     }
 
     open func urlIO(log: String) {
