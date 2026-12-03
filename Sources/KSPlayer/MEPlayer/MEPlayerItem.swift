@@ -39,6 +39,8 @@ public final class MEPlayerItem: Sendable {
     private var videoAdaptation: VideoAdaptationState?
     private var videoDisplayCount = UInt8(0)
     private var seekByBytes = false
+    /// A live stream's timestamps carried on across its packager's steps back.
+    private var timestampMend = TimestampMend()
     private var lastVideoDisplayTime = CACurrentMediaTime()
     public private(set) var chapters: [Chapter] = []
     public var currentPlaybackTime: TimeInterval {
@@ -487,7 +489,8 @@ extension MEPlayerItem {
                     timeStamp = position + increase
                 } else {
                     increase *= Int64(AV_TIME_BASE)
-                    timeStamp = Int64(time.seconds) * Int64(AV_TIME_BASE) + increase
+                    // The clock runs on the mended timeline, the demuxer on the stream's own.
+                    timeStamp = Int64(time.seconds) * Int64(AV_TIME_BASE) + increase - timestampMend.latest
                 }
                 let seekMin = increase > 0 ? timeStamp - increase + 2 : Int64.min
                 let seekMax = increase < 0 ? timeStamp - increase - 2 : Int64.max
@@ -512,6 +515,7 @@ extension MEPlayerItem {
                     continue
                 }
                 isSeek = true
+                timestampMend.seeked()
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
@@ -586,6 +590,9 @@ extension MEPlayerItem {
                         return readResult  // 当前 packet 已越界，丢弃；下一次 read 从 lowerBound 关键帧开始
                     }
                 }
+                if duration == 0 {
+                    mendTimestamps(of: corePacket, track: first)
+                }
                 packet.assetTrack = first
                 if first.mediaType == .video {
                     if options.readVideoTime == 0 {
@@ -616,6 +623,33 @@ extension MEPlayerItem {
             }
         }
         return readResult
+    }
+
+    /// Moves a live packet's timestamps on by the steps back its stream's clock has taken.
+    private func mendTimestamps(of packet: UnsafeMutablePointer<AVPacket>, track: FFmpegAssetTrack) {
+        guard let timebase = formatCtx?.pointee.streams[Int(packet.pointee.stream_index)]?.pointee.time_base else {
+            return
+        }
+        let raw = packet.pointee.dts != Int64.min ? packet.pointee.dts : packet.pointee.pts
+        guard raw != Int64.min else {
+            return
+        }
+        let microseconds = AVRational(num: 1, den: AV_TIME_BASE)
+        let offset = track.mediaType == .video || track.mediaType == .audio
+            ? timestampMend.offset(stream: packet.pointee.stream_index,
+                                   time: av_rescale_q(raw, timebase, microseconds),
+                                   duration: av_rescale_q(packet.pointee.duration, timebase, microseconds))
+            : timestampMend.latest
+        guard offset != 0 else {
+            return
+        }
+        let ticks = av_rescale_q(offset, microseconds, timebase)
+        if packet.pointee.pts != Int64.min {
+            packet.pointee.pts += ticks
+        }
+        if packet.pointee.dts != Int64.min {
+            packet.pointee.dts += ticks
+        }
     }
 
     private func pause() {
